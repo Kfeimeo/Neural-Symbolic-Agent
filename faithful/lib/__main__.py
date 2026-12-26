@@ -7,12 +7,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="faithful.lib")
     sub = parser.add_subparsers(dest="command", required=True)
     b = sub.add_parser("build", help="compile kernel executables with ghc")
-    b.add_argument("targets", nargs="*", default=[DEFAULT_TARGET], choices=list(TARGETS) + ["all"])
+    b.add_argument("targets", nargs="*", default=None, choices=list(TARGETS) + ["all"])
     b.add_argument("-O", dest="optimisation", default="-O1")
     sub.add_parser("info", help="show targets, executables and served operations")
     args = parser.parse_args(argv)
     if args.command == "build":
-        targets = list(TARGETS) if "all" in args.targets else args.targets
+        requested = args.targets or [DEFAULT_TARGET]
+        targets = list(TARGETS) if "all" in requested else requested
         for t in targets:
             print(f"[{t}] -> {build(t, optimisation=args.optimisation)}", flush=True)
     else:

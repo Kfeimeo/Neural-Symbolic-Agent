@@ -24,9 +24,11 @@ from .kernel import (Kernel, KernelPool, KernelOptions, KernelError, KernelProce
                      TARGETS, DEFAULT_TARGET, build, ensure_executable, executable_path, register_target, operations)
 from .evaluate import Interpreter, EvaluationError, curry, evaluate
 from .domain import Domain, FunctionalDomain, Primitive, Task, Evaluator, PythonEvaluator, KernelEvaluator
+from .rules import Rule, parse_rules
 from .compression import (Compressor, CompressionResult, OriginalCompressor, VersionSpaceCompressor, StitchCompressor,
-                          NoCompression, make_compressor, accounting)
+                          BabbleCompressor, NoCompression, make_compressor, accounting)
 from .stitch import StitchOptions, LEAF_COST
+from .babble import BabbleOptions
 from .parallel import WakePool
 from .recognition import Recognition
 from .ec import ExploreCompress, ECConfig, SearchConfig, DreamConfig, RecognitionConfig, RoundRecord, WakeTrace, explore_compress

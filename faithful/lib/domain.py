@@ -11,6 +11,9 @@ A domain delivers four things to the Explore–Compress driver:
 4. **Dreams** — :meth:`Domain.dream` turning a program sampled from the current
    library into a training task (``None`` rejects the draw).
 
+Optionally it also states the DSL's **equational theory** — :attr:`Domain.rewrite_rules`,
+used by compressors that learn abstractions modulo equations (babble).
+
 Execution semantics may live in Python (:class:`PythonEvaluator`, the default,
 built from each primitive's ``implementation``) or in a Haskell executable
 (:class:`KernelEvaluator`, used by the Grid domain and by anything built like
@@ -26,6 +29,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 
 from . import ast
 from .evaluate import EvaluationError, Interpreter, curry
+from .rules import Rule, as_rules, check_symbols
 
 # ---- data ----------------------------------------------------------------------
 
@@ -118,10 +122,16 @@ class Domain(ABC):
     log_variable: float = 0.
     feature_dim: int = 0
     evaluator: Optional[Evaluator] = None    # defaults to a PythonEvaluator over ``primitives``
+    # Optional equational theory of the DSL: ``Rule`` objects or ``"name: lhs => rhs"``
+    # strings (``<=>`` for both directions), e.g. ``"add-commute: (+ ?x ?y) => (+ ?y ?x)"``.
+    # Normalised to ``Rule`` objects and checked against ``primitives`` on construction.
+    rewrite_rules: Sequence["Rule | str"] = ()
 
     def __init__(self):
         if self.evaluator is None:
             self.evaluator = PythonEvaluator(self.primitives)
+        self.rewrite_rules = as_rules(self.rewrite_rules)
+        check_symbols(self.rewrite_rules, (p.name for p in self.primitives))
 
     # 1. DSL ---------------------------------------------------------------------------
     def grammar(self) -> ast.Grammar:
@@ -183,8 +193,9 @@ class FunctionalDomain(Domain):
     def __init__(self, name: str, request: ast.Type, primitives: Sequence[Primitive], feature_dim: int,
                  features: Callable[[Task], Any], log_likelihood: Optional[Callable[[Task, ast.Program, Sequence[Any]], float]] = None,
                  dream: Optional[Callable[..., Optional[Task]]] = None, evaluator: Optional[Evaluator] = None,
-                 log_variable: float = 0.):
+                 log_variable: float = 0., rewrite_rules: Sequence["Rule | str"] = ()):
         self.name, self.request, self.primitives, self.feature_dim = name, request, list(primitives), feature_dim
+        self.rewrite_rules = list(rewrite_rules)
         self.log_variable, self.evaluator = log_variable, evaluator
         self._features, self._log_likelihood, self._dream = features, log_likelihood, dream
         super().__init__()

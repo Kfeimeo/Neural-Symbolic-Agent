@@ -10,8 +10,10 @@ the **same** Haskell core and recognition network with explicit dependencies:
 | Kernel build / lookup / process | `kernel.py` | Named build targets, `FAITHFUL_*` discovery, auto-build, timeouts, restart, thread lock |
 | Execution semantics in Python | `evaluate.py` | Interpreter for protocol v1 programs over Python primitives |
 | Domain contract | `domain.py` | `Domain`: DSL + semantics, likelihood, features, dreams |
-| Compression backends | `compression.py` | `OriginalCompressor`, `VersionSpaceCompressor`, `StitchCompressor` with one `compress(kernel, grammar, frontiers)` |
+| Compression backends | `compression.py` | `OriginalCompressor`, `VersionSpaceCompressor`, `StitchCompressor`, `BabbleCompressor` with one `compress(kernel, grammar, frontiers)` |
 | Stitch backend | `stitch.py` | Full `stitch_core` option surface, program ⇄ s-expression conversion |
+| Rewrite rules | `rules.py` | `Rule`: the DSL's equational theory, shape and type checks |
+| babble backend | `babble.py` | `babble_core` binding wrapper, spine-form program ⇄ s-expression conversion |
 | Explore–Compress | `ec.py` | `ExploreCompress(domain, kernel, compressor, config)` |
 | Examples | `domains/` | `GridDomain` (Haskell semantics), `ListDomain`/`ArithmeticDomain` (Python semantics) |
 
@@ -97,6 +99,39 @@ class Arithmetic(Domain):
 * `Task(name, examples=[(inputs, output)], request)` holds only I/O examples.
 * `FunctionalDomain(...)` assembles a domain from plain functions without subclassing.
 
+### Rewrite rules (optional)
+
+A domain may also state equations that hold between its programs. Compressors that
+learn abstractions modulo equations (`BabbleCompressor`) read them; everything else
+ignores them.
+
+```python
+class Arithmetic(Domain):
+    ...
+    rewrite_rules = ["add-commute: (+ ?x ?y) => (+ ?y ?x)",          # strings or Rule objects
+                     Rule("add-assoc", "(+ (+ ?a ?b) ?c)", "(+ ?a (+ ?b ?c))", bidirectional=True)]
+```
+
+Patterns use the program syntax of `ast.parse_program`; `?x` is a pattern variable
+and stands for one complete argument. `=>` rewrites left to right, `<=>` both ways;
+`parse_rules(text)` reads one rule per line with `//` comments. `Domain.__init__`
+turns the field into `Rule` objects and rejects rules that mention a primitive the
+DSL does not have. `Rule` itself rejects the shapes that cannot be sound for a
+first-order matcher:
+
+* a pattern variable that occurs under different numbers of lambdas — moving a term
+  across a binder changes its de Bruijn indices, so `(map (lambda (?f $0)) ?xs) =>
+  (map ?f ?xs)` is refused;
+* a free de Bruijn index in a pattern, a right-side variable the left side does not
+  bind, and a bare variable on a matching side (`?x => (id ?x)` matches everything).
+
+`rules.typecheck(kernel, grammar, rule)` additionally checks with the kernel that
+the right side is well typed and at least as general as the left one.
+
+None of this proves a rule. A rule is an assertion by the domain author, and a rule
+that holds only on a sub-domain (clipping, empty inputs, overflow) is the usual way
+to get one wrong. See *babble* below for how rewrites are validated.
+
 ## Running Explore–Compress
 
 ```python
@@ -174,11 +209,15 @@ evaluation boundaries.
 OriginalCompressor(arity=1, iterations=3)               # frozen Haskell `compress`
 VersionSpaceCompressor(iterations=3, arity=1, top_i=300, beam_size=10**6)   # `vs_compress`
 StitchCompressor(iterations=3, options=StitchOptions(max_arity=2), mode="iterative", rewrite="auto", gate="none")
+BabbleCompressor(iterations=3, options=BabbleOptions(lps=1), rules=None, gate="none")   # modulo Domain.rewrite_rules
 ```
 
 All return `CompressionResult(grammar, frontiers, inventions, history, statistics)`;
 unsolved frontiers pass through, inputs are never mutated, and rewritten programs
-are β-equivalent, η-long and typed (`faithful/tests/test_lib.py::test_compressors_share_contract`).
+are η-long and typed. For the first three they are also β-equivalent to the
+originals (`faithful/tests/test_lib.py::test_compressors_share_contract`);
+`BabbleCompressor` may replace a program by one that is equal only under the
+domain's rules, after checking it against the task.
 
 ### Stitch
 
@@ -205,8 +244,67 @@ Known backend limits found while wrapping (vendored Windows wheel): Stitch's
 kernel's η-long form rejects — leave it off; `utility_by_rewrite=True` overflows
 the Rust stack. Both are documented on `StitchOptions`.
 
+### babble
+
+[babble](https://github.com/dcao/babble) (Cao et al., POPL 2023) learns library
+functions *modulo an equational theory*: it saturates an e-graph of the corpus with
+rewrite rules and anti-unifies e-classes instead of syntax trees, so `(+ x 1)` and
+`(+ 1 x)` share an abstraction under commutativity. It has no Python package;
+`bindings/babble_core` is a PyO3 binding built from a vendored, patched copy:
+
+```powershell
+pip install ./bindings/babble_core      # needs a Rust toolchain; builds an abi3 wheel
+```
+
+`faithful.lib.babble` wraps the binding the way `faithful.lib.stitch` wraps Stitch:
+`compress(programs, rules, BabbleOptions(...))` returns the library functions as
+`invented` ASTs, one rewritten program per input, babble's costs and the raw JSON.
+Passing *groups* of programs instead asserts the members of a group equal and
+returns one representative per group.
+
+**Program representation.** Kernel programs are curried, `((+ a) b)`. babble gets
+them in spine form: a primitive or invention with all the arguments it is applied
+to is one node, `(+ a b)`; only computed functions use an explicit application,
+`(@ $1 a)`. A hole of the anti-unifier is then always a complete argument and never
+a partial application, and rules have the natural shape `(+ ?x ?y)`. Existing
+inventions are opaque symbols: rules do not apply inside them. `babble.encode` /
+`babble.decode` are the two directions; `babble.eta_expand` saturates an invention
+that babble applied to too few arguments (it may pick a pattern rooted at a lambda).
+
+**`BabbleCompressor`** adds what babble does not know about:
+
+* *Types.* Every proposed function is typed by the kernel; a round with an ill-typed
+  proposal is rejected. Rules are type-checked first (`check_rule_types=False` skips).
+* *Validation.* A rewritten program that is β-equivalent to the original is accepted
+  as is. One that is not — a rule was used — must be validated: `verify(index,
+  program, kernel)` if given, else the bound domain's likelihood on the task (it must
+  explain the task at least as well as the entry it replaces). `ExploreCompress`
+  binds the domain and tasks before every compression. With neither, such rewrites
+  are refused and the entry keeps its program. `statistics["attempts"][i]["rewrites"]`
+  counts `beta`, `verified`, `refuted`, `unverifiable`, `unscorable`, `unchanged`.
+  Agreement on a task's examples is the same evidence Wake accepts a program on; it
+  is not a proof of the rule.
+* *Selection.* One round asks babble for `options.lps` functions (default 1) and
+  refits the grammar with `compression_objective`. `gate="mdl"` keeps the round only
+  if the DreamCoder MDL objective improves.
+* *Program form.* By default babble sees complete programs, as in its own DreamCoder
+  evaluation; holes under the request's lambdas become functions of the input, so a
+  learned function is used as `(f (lambda 1))`. `strip_request_lambdas=True` gives
+  first-order parameters but babble then counts every input passed explicitly and
+  proposes less on small corpora.
+
+On the test corpus (six programs for `x*(x+1)+k` with `+` and `*` written in either
+order) syntactic babble finds no abstraction, Stitch reaches MDL 70.2 with three
+inventions, and babble with the two commutativity rules reaches 51.8 with one
+(`faithful/tests/test_babble.py`). This is one constructed example, not a benchmark.
+
+Changes to the vendored babble, both needed for correct output, are listed in
+`bindings/babble_core/vendor/README.md`. Not wired up: babble's `eqsat`-only and
+ILP extractors, and learning with inventions inlined.
+
 ## Tests
 
 ```powershell
 python -m pytest faithful/tests/test_lib.py faithful/tests/test_pool.py -q
+python -m pytest faithful/tests/test_babble.py -q      # skipped when babble_core is not installed
 ```

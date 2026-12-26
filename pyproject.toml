@@ -13,6 +13,8 @@ dependencies = ["torch>=2.2", "cloudpickle>=3"]
 # Stitch abstraction learning backend (faithful.lib.stitch / StitchCompressor).
 # A matching wheel is also vendored under faithful/vendor for Python 3.12 on Windows.
 stitch = ["stitch_core==0.1.29"]
+# The babble backend (faithful.lib.babble / BabbleCompressor) needs `babble_core`, which is
+# not on PyPI: build it from this repository with `pip install ./bindings/babble_core`.
 # Historical reference tests against the pinned ellisk42/ec checkout.
 reference = ["frozendict==2.4.7"]
 test = ["pytest>=8"]

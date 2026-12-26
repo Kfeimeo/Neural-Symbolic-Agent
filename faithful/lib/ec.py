@@ -243,6 +243,8 @@ class ExploreCompress:
             persistent = self.rescore_all([self.merge(p, f) for p, (f, _) in zip(persistent, found)], self.grammar)
             seconds["wake"] = time.perf_counter() - t0; t0 = time.perf_counter()
             solved = sum(1 for f in persistent if f["entries"])
+            bind = getattr(self.compressor, "bind", None)
+            if bind is not None: bind(self.domain, tasks)   # rules and task-level validation for equational backends
             compression = self.compressor.compress(self.kernel, self.grammar, persistent)
             self.grammar, persistent = compression.grammar, compression.frontiers
             self.frontiers = {t.name: f for t, f in zip(tasks, persistent)}

@@ -10,6 +10,9 @@ whose ``grammar`` and ``frontiers`` plug straight back into the driver. Unsolved
   needs the ``versionspace`` kernel target (the default).
 * :class:`StitchCompressor` — Stitch proposes abstractions through the Rust
   backend; typing, rewriting and acceptance are configurable (see its docstring).
+* :class:`BabbleCompressor` — babble learns abstractions modulo the domain's
+  rewrite rules (:attr:`faithful.lib.domain.Domain.rewrite_rules`); every rewrite
+  that is not a β-equivalence is re-validated against the task.
 """
 from __future__ import annotations
 import copy
@@ -19,6 +22,8 @@ from typing import Optional, Sequence
 from . import ast
 from .kernel import Kernel, KernelError
 from . import stitch as stitch_api
+from . import babble as babble_api
+from . import rules as rules_api
 
 @dataclass
 class CompressionResult:
@@ -44,6 +49,10 @@ def accounting(kernel: Kernel, grammar: ast.Grammar, frontiers: Sequence[ast.Fro
 
 class Compressor:
     name = "abstract"
+    def bind(self, domain, tasks) -> None:
+        """Called by the driver before each ``compress`` with the domain and the tasks,
+        one per frontier and in the same order. Backends that only need the grammar
+        and the frontiers ignore it."""
     def compress(self, kernel: Kernel, grammar: ast.Grammar, frontiers: Sequence[ast.Frontier]) -> CompressionResult:
         solved = [copy.deepcopy(f) for f in frontiers if f["entries"]]
         if not solved:
@@ -241,8 +250,189 @@ class StitchCompressor(Compressor):
             g, fs, objective = g2, fs2, objective2
         return CompressionResult(g, fs, new_productions(grammar, g), history, stats)
 
+# ---- babble ----------------------------------------------------------------------------------
+
+def _invented(p: ast.Program, out: Optional[set] = None) -> set[str]:
+    """Keys of the inventions a program uses directly (not those nested inside them)."""
+    out = set() if out is None else out
+    if "application" in p:
+        for q in p["application"]: _invented(q, out)
+    elif "abstraction" in p: _invented(p["abstraction"], out)
+    elif "invented" in p: out.add(ast.program_key(p))
+    return out
+
+class BabbleCompressor(Compressor):
+    """Abstraction learning modulo an equational theory, with the ``babble_core`` backend.
+
+    babble saturates an e-graph of the corpus with the rewrite rules, anti-unifies
+    e-classes instead of syntax trees, and selects library functions by beam search.
+    Two programs that differ only by a rule (``(+ x 1)`` and ``(+ 1 x)`` under
+    commutativity) therefore share one abstraction.
+
+    ``rules``
+        :class:`~faithful.lib.rules.Rule` objects or ``"name: lhs => rhs"`` strings.
+        ``None`` (default) takes :attr:`Domain.rewrite_rules` of the bound domain;
+        ``()`` runs purely syntactic babble.
+    ``verify``
+        ``verify(index, program, kernel) -> bool`` for a program that replaces an
+        entry of ``frontiers[index]`` and is **not** β-equivalent to it, which only
+        happens when a rule was applied. When the compressor is bound to a domain
+        (the driver does this) the default checks that the program still explains
+        the task at least as well as the entry it replaces. With no ``verify`` and
+        no bound domain such rewrites are refused and the entry keeps its program.
+        A rule is an assertion by the domain author; this check is what keeps a
+        wrong rule from putting a wrong program into a frontier.
+    ``gate``
+        ``"none"``: accept every round whose abstractions are well typed and used.
+        ``"mdl"``: additionally require the DreamCoder MDL objective to improve; stop
+        at the first rejection.
+    ``options``
+        :class:`faithful.lib.babble.BabbleOptions`. One round selects ``options.lps``
+        library functions jointly (default 1), so ``iterations`` rounds add at most
+        ``iterations * lps`` inventions.
+    ``strip_request_lambdas``
+        ``False`` (default) sends complete programs, which is how babble was evaluated
+        on DreamCoder corpora. A hole under ``n`` lambdas becomes a function of those
+        ``n`` variables, so the parameters of an abstraction are then functions of the
+        task input (``(f (lambda 1))`` rather than ``(f 1)``). ``True`` removes the
+        request's outer lambdas first (inputs are free ``$i``): parameters are first
+        order, but every input an abstraction mentions is passed explicitly, which
+        babble's size-based selection counts against it, so it proposes fewer.
+    ``check_rule_types``
+        Type every rule under the grammar first (:func:`faithful.lib.rules.typecheck`)
+        and raise ``ValueError`` for a rule that does not preserve types.
+
+    Inventions already in the grammar are opaque symbols to babble: rules do not
+    apply inside them. A frontier entry whose rewrite is refused keeps its original
+    program; entries that become identical after rewriting are merged.
+    """
+    name = "babble"
+    def __init__(self, iterations: int = 3, options: Optional[babble_api.BabbleOptions] = None, *,
+                 rules: Optional[Sequence["rules_api.Rule | str"]] = None, verify=None, gate: str = "none",
+                 epsilon: float = 1e-10, strip_request_lambdas: bool = False, check_rule_types: bool = True):
+        if gate not in ("none", "mdl"): raise ValueError("gate in {none,mdl}")
+        self.iterations = iterations
+        self.options = copy.copy(options) if options else babble_api.BabbleOptions()
+        self.rules = None if rules is None else rules_api.as_rules(rules)
+        self.verify, self.gate, self.epsilon = verify, gate, epsilon
+        self.strip, self.check_rule_types = strip_request_lambdas, check_rule_types
+        self._domain = None; self._tasks: list = []; self._index: list[int] = []
+
+    def bind(self, domain, tasks) -> None:
+        self._domain, self._tasks = domain, list(tasks)
+
+    def active_rules(self) -> list:
+        """Explicit ``rules``, else the bound domain's ``rewrite_rules``, else none."""
+        if self.rules is not None: return self.rules
+        return rules_api.as_rules(getattr(self._domain, "rewrite_rules", ()) or ()) if self._domain is not None else []
+
+    def compress(self, kernel, grammar, frontiers):
+        if self._domain is not None and len(self._tasks) != len(frontiers):
+            raise ValueError(f"BabbleCompressor is bound to {len(self._tasks)} tasks but received {len(frontiers)} frontiers")
+        self._index = [i for i, f in enumerate(frontiers) if f["entries"]]   # solved position -> caller's index
+        return super().compress(kernel, grammar, frontiers)
+
+    # -- helpers
+    def _flatten(self, frontiers):
+        programs, slots, wraps = [], [], []
+        for i, f in enumerate(frontiers):
+            n = ast.arity(f["request"]) if self.strip else 0
+            for j, e in enumerate(f["entries"]):
+                p, k = e["program"], 0
+                while k < n and "abstraction" in p: p, k = p["abstraction"], k + 1
+                programs.append(p); slots.append((i, j)); wraps.append(k)
+        return programs, slots, wraps
+
+    def _verify(self, kernel, i: int, entry: dict, program: ast.Program) -> Optional[bool]:
+        """``None`` when there is nothing to verify against."""
+        index = self._index[i]
+        if self.verify is not None: return bool(self.verify(index, program, kernel))
+        if self._domain is None: return None
+        return self._domain.score(self._tasks[index], program, kernel) >= entry["log_likelihood"] - 1e-9
+
+    def _round(self, kernel, grammar, frontiers, rules, attempt):
+        """One babble call. Returns ``(grammar, frontiers, objective, inventions)`` or ``None``."""
+        programs, slots, wraps = self._flatten(frontiers)
+        result = babble_api.compress(programs, rules, self.options)
+        attempt.update(native=result.json, proposals=[dict(name=a.name, body=a.body, proposal=a.program, arity=a.arity)
+                                                      for a in result.abstractions])
+        if not result.abstractions:
+            attempt["rejection"] = "no compressive abstraction"; return None
+        # Type the proposals in dependency order; an abstraction may use an earlier one.
+        g2 = ast.grammar([dict(p, log_weight=0.) for p in grammar["productions"]], 0.)
+        typed = {}
+        for a in result.abstractions:
+            try: tp = kernel.infer(g2, a.program)
+            except KernelError as e:
+                attempt["rejection"] = f"{a.name} is ill-typed under the DreamCoder grammar: {e.message}"; return None
+            key = ast.program_key(a.program)
+            if key not in typed and all(key != ast.program_key(p["program"]) for p in g2["productions"]):
+                g2["productions"].append(ast.production(a.program, tp, 0.))
+            typed[key] = (a.program, tp)
+        # Validate each rewritten program: scorable under the new grammar, and equal to
+        # the original either by β-reduction or, failing that, on the task.
+        arities = {key: ast.arity(tp) for key, (_, tp) in typed.items()}
+        rewritten = [babble_api.eta_expand(ast.abstractions(p, n), arities) for p, n in zip(result.rewritten, wraps)]
+        def check(k, job):
+            (i, j), q = job
+            entry = frontiers[i]["entries"][j]
+            if q == entry["program"]: return "unchanged"
+            try:
+                if k.score(g2, frontiers[i]["request"], q) is None: return "unscorable"
+                if k.beta(entry["program"]) == k.beta(q): return "beta"
+            except KernelError: return "unscorable"
+            verdict = self._verify(k, i, entry, q)
+            return "unverifiable" if verdict is None else "verified" if verdict else "refuted"
+        verdicts = kernel.map(check, list(zip(slots, rewritten)))
+        counts = {v: verdicts.count(v) for v in ("unchanged", "beta", "verified", "refuted", "unverifiable", "unscorable")}
+        attempt["rewrites"] = counts
+        fs = copy.deepcopy(frontiers)
+        for ((i, j), q), verdict in zip(zip(slots, rewritten), verdicts):
+            if verdict in ("beta", "verified"): fs[i]["entries"][j]["program"] = q
+        for f in fs:   # entries that became the same program
+            seen, unique = set(), []
+            for e in f["entries"]:
+                key = ast.program_key(e["program"])
+                if key not in seen: seen.add(key); unique.append(e)
+            f["entries"] = unique
+        used = set().union(*(_invented(e["program"]) for f in fs for e in f["entries"]))
+        known = {ast.program_key(p["program"]) for p in grammar["productions"]}
+        inventions = [(p, tp) for key, (p, tp) in typed.items() if key in used and key not in known]
+        if not inventions:
+            attempt["rejection"] = "no validated rewrite uses a new abstraction"; return None
+        g2["productions"] = [dict(p, log_weight=0.) for p in grammar["productions"]] + [ast.production(p, tp, 0.) for p, tp in inventions]
+        fit = kernel.call("compression_objective", grammar=g2, frontiers=fs)
+        attempt["objective"] = fit["objective"]
+        return fit["grammar"], fs, fit["objective"], inventions
+
+    def _compress(self, kernel, grammar, frontiers):
+        if not kernel.supports("compression_objective"):
+            raise KernelError("BabbleCompressor needs the 'bridge' or 'versionspace' kernel target", "compression_objective")
+        rules = self.active_rules()
+        if rules and self.check_rule_types:
+            for rule in rules: rules_api.typecheck(kernel, grammar, rule)
+        stats = {"backend_version": babble_api.backend_version(), "babble_revision": babble_api.backend_revision(),
+                 "options": self.options.kwargs(), "gate": self.gate, "rules": [str(r) for r in rules],
+                 "verification": "callback" if self.verify is not None else "domain" if self._domain is not None else "none",
+                 "attempts": []}
+        g, fs, history = grammar, frontiers, []
+        base = kernel.call("compression_objective", grammar=g, frontiers=fs)
+        g, objective = base["grammar"], base["objective"]
+        for _ in range(self.iterations):
+            attempt = {}; stats["attempts"].append(attempt)
+            outcome = self._round(kernel, g, fs, rules, attempt)
+            if outcome is None: break
+            g2, fs2, objective2, inventions = outcome
+            if self.gate == "mdl" and objective2 <= objective + self.epsilon:
+                attempt["rejection"] = "no improvement in DreamCoder MDL"; break
+            for program, tp in inventions:
+                history.append(dict(before=objective, after=objective2, invented=program, type=tp))
+            g, fs, objective = g2, fs2, objective2
+        return CompressionResult(g, fs, new_productions(grammar, g), history, stats)
+
 def make_compressor(spec: str | Compressor | None, **kwargs) -> Compressor:
-    """``"original" | "versionspace" | "stitch" | "none"`` or an instance."""
+    """``"original" | "versionspace" | "stitch" | "babble" | "none"`` or an instance."""
     if spec is None: return OriginalCompressor(**kwargs)
     if isinstance(spec, Compressor): return spec
-    return {"original": OriginalCompressor, "versionspace": VersionSpaceCompressor, "stitch": StitchCompressor, "none": NoCompression}[spec](**kwargs)
+    return {"original": OriginalCompressor, "versionspace": VersionSpaceCompressor, "stitch": StitchCompressor,
+            "babble": BabbleCompressor, "none": NoCompression}[spec](**kwargs)

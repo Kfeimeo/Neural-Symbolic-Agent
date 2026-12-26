@@ -1,0 +1,20 @@
+[package]
+name = "babble_core"
+version = "0.1.0"
+edition = "2021"
+description = "Python bindings for babble (library learning modulo equational theories)"
+publish = false
+
+[lib]
+name = "babble_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+# babble has no crates.io release and no longer builds on current Rust; see vendor/README.md.
+babble = { path = "vendor/babble" }
+egg = { git = "https://github.com/dcao/egg", features = ["serde-1"] }
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py311"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
